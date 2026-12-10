@@ -1,0 +1,8 @@
+__pycache__/
+*.py[cod]
+*.dll
+*.nupkg
+*.zip
+.music-player.json
+State/
+docs/demo-frame.json
