@@ -10,6 +10,8 @@ import tempfile
 import threading
 import time
 
+from artwork import CoverLoader
+
 CENTERS = (63, 180, 500, 1400, 4000, 10000)
 SAMPLE_RATE = 32000
 WINDOW_SIZE = 2048
@@ -111,6 +113,7 @@ class Player:
         self.properties = {}
         self.sequence = 0
         self.visual = Visualizer()
+        self.cover = CoverLoader()
         self.active = None
         path = str(Path(self.directory.name) / "player.sock")
         arguments = ["mpv", "--no-config", "--idle=yes", "--no-terminal", "--no-video",
@@ -186,6 +189,7 @@ class Player:
     def open(self, path, position=0):
         self.visual.stop()
         self.active = path
+        self.cover.request(path)
         for key in ("time-pos", "duration", "metadata"):
             self.properties.pop(key, None)
         self.command("set_property", "pause", False)
@@ -207,6 +211,7 @@ class Player:
 
     def close(self):
         self.visual.stop()
+        self.cover.close()
         self.socket.close()
         if self.process.poll() is None:
             self.process.terminate()

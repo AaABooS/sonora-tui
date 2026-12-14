@@ -8,8 +8,8 @@ items = json.loads((root / "docs/demo-frame.json").read_text(encoding="utf-8"))
 font = ImageFont.truetype("consola.ttf", 17)
 bold = ImageFont.truetype("consolab.ttf", 17)
 cell = round(font.getlength("M"))
-line_height = 22
-width, height = cell * 112 + 80, line_height * 32 + 100
+line_height = cell * 2
+width, height = cell * 112 + 80, line_height * (1 + max(item[0] for item in items)) + 100
 picture = Image.new("RGB", (width,height), "#0e1524")
 draw = ImageDraw.Draw(picture)
 draw.rounded_rectangle((18,18,width-18,height-18), radius=20, fill="#131c2c", outline="#334155", width=1)
@@ -20,6 +20,11 @@ draw.text((width//2,40),"SONORA   /   TERMINAL MUSIC PLAYER",anchor="mm",font=bo
 colors={1:"#7dd3fc",2:"#d8b4fe",3:"#8797af",4:"#e1e9fa",5:"#ffffff"}
 for row,col,value,kind in items:
     x,y=40+col*cell,74+row*line_height
+    if kind == "cover":
+        for index, (upper, lower) in enumerate(value):
+            draw.rectangle((x+index*cell,y,x+(index+1)*cell-1,y+line_height//2-1),fill=tuple(upper))
+            draw.rectangle((x+index*cell,y+line_height//2,x+(index+1)*cell-1,y+line_height-1),fill=tuple(lower))
+        continue
     if kind==5:
         end = 66 if row>=4 else len(value)
         draw.rectangle((x,y,x+end*cell,y+line_height),fill="#23445f")

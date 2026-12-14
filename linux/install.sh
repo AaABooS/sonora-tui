@@ -15,7 +15,7 @@ if [ -e "$launcher" ] && ! grep -Fq '# Sonora repository launcher' "$launcher"; 
     exit 1
 fi
 mkdir -p "$app_dir" "$bin_dir"
-install -m 0644 "$source_dir/sonora.py" "$source_dir/audio.py" "$app_dir/"
+install -m 0644 "$source_dir/sonora.py" "$source_dir/audio.py" "$source_dir/artwork.py" "$app_dir/"
 cat > "$launcher" <<'LAUNCHER'
 #!/bin/sh
 # Sonora repository launcher

@@ -18,7 +18,7 @@ cd ~/Music
 sonora
 ```
 
-The installer sets up Sonora for the current Windows user and downloads the pinned NAudio libraries from NuGet. Run `sonora -Ascii` for plain symbols. Reopen any terminal that was running before a PATH change.
+The installer sets up Sonora for the current Windows user and downloads pinned NAudio and TagLibSharp libraries from NuGet. Run `sonora -Ascii` for plain symbols. Reopen any terminal that was running before a PATH change.
 
 ## Linux
 
@@ -36,11 +36,18 @@ sonora
 
 If needed, add `~/.local/bin` to your shell's startup configuration. Run `sonora --ascii` for plain symbols or `sonora /path/to/album` to open a different folder.
 
+## High-resolution album artwork
+
+Sonora uses Sixel in compatible Windows Terminal sessions, and the Kitty graphics protocol in Kitty or WezTerm on Linux. It uses colored terminal cells when image graphics are unavailable. The artwork keeps its aspect ratio above the track details.
+
+On Windows, use **sonora -CoverRenderer Cells** to select the cell renderer, or **sonora -CoverRenderer Sixel** to explicitly request Sixel. On Linux, set **SONORA_COVER_RENDERER=cells** to select the cell renderer.
+
 ## Features
 
 - Recursive library scan, live refresh, folder browsing and filename search.
 - Favorites, reordering queue, M3U/M3U8 discovery, named playlists and per-folder playback resume.
 - Playback progress, six-band EQ with presets, live spectrum and stereo levels.
+- Album artwork above the track details in terminals with at least 23 rows. Covers scale with the available space and keep their original aspect ratio. Sonora reads embedded art first, then checks the folder for a matching image name or a file such as cover.jpg, folder.png, or front.jpg.
 - Twelve themes and optional ASCII interface symbols.
 
 | Key | Action |
@@ -50,8 +57,13 @@ If needed, add `~/.local/bin` to your shell's startup configuration. Run `sonora
 | `Left` / `Right`, `N` / `P` | Seek or skip |
 | `/`, `F`, `B` | Search, favorite, resume last track |
 | `A`, `I`, `L` | Add to queue, play next, save queue as playlist |
-| `E`, `W` | Equalizer and visualizer |
+| `E` then `P` | Cycle Flat, Bass, Vocal, Bright, Night, Cinema, Lo-Fi, Rock, Acoustic, Electronic, Jazz, Warm, Air (0 resets to Flat) |
+| `W` | Spectrum, stereo, off, mirror, skyline, LED matrix, Bass Vortex, Waterfall, Studio |
 | `T`, `D`, `H`, `Q` | Themes, ASCII, help, quit |
+
+In a wide terminal, the visualizer and equalizer share a separate panel at the bottom right. The spectrum grows up to 24 rows as space allows. Use `R` for repeat and `S` for shuffle.
+
+In a wide terminal, Studio shows relative low, mid and high spectrum averages (B/M/H), falling peak markers and left/right meters. Bass Vortex puts bass in the center. Waterfall shows recent spectra, newest at the top.
 
 Windows uses NAudio and Windows codecs. Linux uses mpv and FFmpeg. Both versions use paths from the local library and keep settings separately for each root folder.
 

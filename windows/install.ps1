@@ -10,12 +10,18 @@ if ((Test-Path -LiteralPath $launcher) -and !(Select-String -LiteralPath $launch
 $support = Join-Path $destination 'MusicPlayer.Audio'
 [void][IO.Directory]::CreateDirectory($support)
 [void][IO.Directory]::CreateDirectory($bin)
-foreach ($part in 'core','winmm','wasapi') {
-    $package = "naudio.$part"
-    $version = '2.2.1'
+$dependencies = @(
+    @{ Folder='core'; Package='naudio.core'; Version='2.2.1'; Dll='NAudio.Core.dll' }
+    @{ Folder='winmm'; Package='naudio.winmm'; Version='2.2.1'; Dll='NAudio.WinMM.dll' }
+    @{ Folder='wasapi'; Package='naudio.wasapi'; Version='2.2.1'; Dll='NAudio.Wasapi.dll' }
+    @{ Folder='taglib'; Package='taglibsharp'; Version='2.3.0'; Dll='TagLibSharp.dll' }
+)
+foreach ($dependency in $dependencies) {
+    $package = $dependency.Package
+    $version = $dependency.Version
     $url = "https://api.nuget.org/v3-flatcontainer/$package/$version/$package.$version.nupkg"
-    $target = Join-Path $support "$part\lib\netstandard2.0"
-    $dll = "NAudio.$(@{core='Core';winmm='WinMM';wasapi='Wasapi'}[$part]).dll"
+    $target = Join-Path $support "$($dependency.Folder)\lib\netstandard2.0"
+    $dll = $dependency.Dll
     $workspace = Join-Path $env:TEMP ("sonora-" + [guid]::NewGuid().ToString('N') + '.zip')
     try {
         Invoke-WebRequest -Uri $url -OutFile $workspace -TimeoutSec 60
@@ -29,13 +35,13 @@ foreach ($part in 'core','winmm','wasapi') {
     } finally { [IO.File]::Delete($workspace) }
 }
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'MusicPlayer.ps1') -Destination $destination -Force
-foreach ($file in 'AudioEngine.cs','LibraryMonitor.cs') {
+foreach ($file in 'AudioEngine.cs','LibraryMonitor.cs','CoverArt.ps1','SixelEncoder.cs') {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot "MusicPlayer.Audio\$file") -Destination $support -Force
 }
 $launcherText = @'
 #requires -Version 7.0
 # Sonora repository launcher
-param([switch]$Ascii, [string]$ThemeName)
+param([switch]$
 $location = Get-Location
 if ($location.Provider.Name -ne 'FileSystem') { throw 'Choose a filesystem folder first.' }
 & (Join-Path $env:LOCALAPPDATA 'Sonora\MusicPlayer.ps1') -Root $location.ProviderPath @PSBoundParameters

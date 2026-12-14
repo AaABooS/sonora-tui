@@ -11,6 +11,7 @@ import time
 import wave
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "linux"))
+from artwork import read_cover
 from audio import Player
 from sonora import PlayerUI
 
@@ -25,8 +26,40 @@ class RecordingScreen:
     def palette(self, name):
         self.theme = name
 
+    def cover(self, row, column, rows, ascii_mode):
+        for offset, pixels in enumerate(rows):
+            self.items.append((row+offset,column,pixels,"cover"))
+
     def put(self, row, column, value, color=4, width=None):
         self.items.append((row,column,str(value)[:width] if width else str(value),color))
+
+
+def demo_cover(path, alternate=False):
+    """Write a synthetic RGB PNG with no imaging dependencies."""
+    import struct
+    import zlib
+
+    size = 96
+    rows = bytearray()
+    for y in range(size):
+        rows.append(0)
+        for x in range(size):
+            sunset = (x - 57)**2 + (y - 36)**2 < 23**2
+            ridge = y > 63 + 13*math.sin(x/12) + 6*math.cos(x/7)
+            if alternate:
+                color = (25, 182, 203) if (x + y)//14 % 2 else (12, 57, 91)
+            elif sunset and not ridge:
+                color = (249, 121 + y, 117)
+            elif ridge:
+                color = (22, 38 + y//5, 76)
+            else:
+                color = (50 + y, 29 + y//4, 105 + x//4)
+            rows.extend(color)
+    def chunk(name, data):
+        return struct.pack(">I",len(data)) + name + data + struct.pack(">I",zlib.crc32(name + data))
+    path.write_bytes(b"\x89PNG\r\n\x1a\n" +
+                     chunk(b"IHDR",struct.pack(">IIBBBBB",size,size,8,2,0,0,0)) +
+                     chunk(b"IDAT",zlib.compress(rows)) + chunk(b"IEND",b""))
 
 
 def tone(path, base):
@@ -55,17 +88,31 @@ def wait(ui, predicate):
 
 
 
-def smoke_terminal(root, home):
+def smoke_terminal(root, home, native=False):
     """Install in a disposable HOME and exercise the real curses screen."""
     import fcntl
     import pty
     import select
+    import shlex
+    import shutil
     import struct
     import subprocess
     import termios
 
     project = Path(__file__).resolve().parents[1]
-    environment = {**os.environ, "HOME": str(home), "TERM": "xterm-256color"}
+    test_bin = home / "test-bin"
+    test_bin.mkdir(parents=True)
+    mpv = test_bin / "mpv"
+    mpv.write_text(f'#!/bin/sh\nexec {shlex.quote(shutil.which("mpv"))} --ao=null "$@"\n')
+    mpv.chmod(0o755)
+    environment = {**os.environ, "HOME": str(home), "TERM": "xterm-256color",
+                   "PATH": f"{test_bin}{os.pathsep}{os.environ['PATH']}"}
+    if native:
+        environment["TERM_PROGRAM"] = "WezTerm"
+        environment.pop("TMUX", None)
+        environment.pop("SONORA_COVER_RENDERER", None)
+    else:
+        environment["SONORA_COVER_RENDERER"] = "cells"
     subprocess.run(["sh", project / "linux/install.sh"], env=environment,
                    check=True, stdout=subprocess.DEVNULL)
     master, slave = pty.openpty()
@@ -87,6 +134,8 @@ def smoke_terminal(root, home):
                         return
                 raise AssertionError(f"Terminal did not display {expected!r}: {buffer[-300:]!r}")
             capture(b"SONORA")
+            os.write(master, b"\r")
+            capture(b"\x1b_Ga=T,q=2" if native else "▀".encode())
             os.write(master, b"h")
             capture(b"Change view")
             os.write(master, b"q")
@@ -106,6 +155,21 @@ def main():
                                 ("Late Hours/03 - Blue Hour", 350),("Focus/04 - Afterimage", 500),
                                 ("Focus/05 - Slow Orbit", 250),("Focus/06 - Quiet Room", 120)):
             tone(root / (name+".wav"),frequency)
+        import subprocess
+        sidecar = root / "Late Hours" / "cover.png"
+        demo_cover(sidecar)
+        demo_cover(root / "Focus" / "cover.png", alternate=True)
+        embedded = folder / "embedded.png"
+        demo_cover(embedded, alternate=True)
+        tagged = root / "Late Hours" / "tagged.mp3"
+        source = root / "Late Hours" / "01 - Night Drive.wav"
+        subprocess.run(["ffmpeg","-v","error","-i",source,"-i",embedded,
+                        "-map","0:a","-map","1:v","-c:a","libmp3lame",
+                        "-c:v","copy","-disposition:v","attached_pic",tagged], check=True)
+        assert read_cover(source) == read_cover(sidecar)
+        assert read_cover(tagged) == read_cover(embedded)
+        assert read_cover(source) != read_cover(tagged)
+        tagged.unlink()
         with Player(no_audio=True) as player:
             ui = PlayerUI(root,player)
             assert len(ui.library.tracks)==6
@@ -116,8 +180,35 @@ def main():
             ui.handle("p")
             assert ui.gains[0] == 6 and player.command("get_property", "af")
             wait(ui, lambda: player.position > 0.35 and max(player.visual.bands) > 0.05)
+            wait(ui, lambda: bool(player.cover.pixels()))
             screen = RecordingScreen()
+            screen.height = 43
             ui.draw(screen)
+            cover = [item for item in screen.items if item[3] == "cover"]
+            assert len(cover) >= 12 and len(cover[0][2]) == 2 * len(cover)
+            assert any("10k Hz" in value for _, _, value, kind in screen.items if kind != "cover")
+            transport = [row for row, col, value, kind in screen.items
+                         if col > 0 and kind != "cover" and "PLAYING" in value]
+            assert transport and min(transport) > cover[-1][0]
+            for mode in range(9):
+                tall = RecordingScreen()
+                tall.height = 65
+                ui.draw(tall)
+                panel = [(row, text) for row, col, text, kind in tall.items
+                         if col > 0 and kind != "cover"]
+                bottom = [row for row, text in panel if text.startswith("╰")]
+                assert bottom == [tall.height - 4]
+                assert any("🔁 Repeat" in text and "🔀 Shuffle" in text for _, text in panel)
+                if mode == 8:
+                    assert any("STUDIO" in text for _, text in panel)
+                ui.handle("w")
+            compact = RecordingScreen()
+            compact.width, compact.height = 50, 24
+            ui.draw(compact)
+            compact_cover = [row for row, col, value, kind in compact.items if kind == "cover"]
+            compact_transport = [row for row, col, value, kind in compact.items
+                                 if kind != "cover" and "PLAYING" in value]
+            assert compact_cover and compact_transport and max(compact_cover) < min(compact_transport)
             if len(sys.argv)>1:
                 Path(sys.argv[1]).write_text(json.dumps(screen.items,ensure_ascii=False),encoding="utf-8")
             ui.handle(" ")
@@ -139,6 +230,7 @@ def main():
             ui.update()
             assert len(ui.library.tracks)==7
         smoke_terminal(root, folder / "home")
+        smoke_terminal(root, folder / "kitty-home", native=True)
         print("Linux smoke passed: installed curses UI, playback clock, pause/resume, seek, auto-next, EQ, spectrum, queue, playlist and refresh.")
 
 

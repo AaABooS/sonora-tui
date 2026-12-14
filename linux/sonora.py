@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Sonora's Linux terminal player."""
 import argparse
+from collections import Counter
 import curses
 import hashlib
 import json
@@ -12,13 +13,23 @@ import sys
 import time
 import unicodedata
 
+from artwork import cover_cells, kitty_cover_enabled, kitty_payload
 from audio import Player
 
 EXTENSIONS = {".mp3", ".flac", ".wav", ".m4a", ".aac", ".wma", ".ogg", ".opus", ".aiff", ".aif", ".alac"}
 TABS = ("Library", "Folders", "Favorites", "Playlists", "Queue")
 BANDS = ("63", "180", "500", "1.4k", "4k", "10k")
 PRESETS = {"Flat": [0]*6, "Bass": [6,4,0,-1,0,0], "Vocal": [-3,-1,1,4,3,0],
-           "Bright": [-1,0,0,1,4,5], "Night": [-4,-2,1,2,-1,-3]}
+           "Bright": [-1,0,0,1,4,5], "Night": [-4,-2,1,2,-1,-3],
+           "Cinema": [4, 2, -1, 1, 2, 3],
+           "Lo-Fi": [2, 3, 1, -1, -3, -5],
+           "Rock": [4, 2, -2, 1, 3, 2],
+           "Acoustic": [-2, 0, 2, 2, 1, 3],
+           "Electronic": [5, 2, -2, -1, 2, 4],
+           "Jazz": [2, 1, 0, 2, 1, 2],
+           "Warm": [2, 3, 2, 0, -1, -2],
+           "Air": [-2, -1, 0, 1, 2, 4]}
+VISUALS = ("FREQUENCY SPECTRUM","STEREO LEVEL","OFF","MIRROR","SKYLINE","LED MATRIX","BASS VORTEX","WATERFALL","STUDIO")
 THEMES = {"Aurora": (117,176,24), "Ember": (215,203,52), "Jade": (121,80,23),
           "Nord": (153,109,60), "Dracula": (141,212,54), "Solarized": (37,178,24),
           "Monokai": (154,197,58), "Ocean": (45,75,25), "Rose Pine": (217,182,95),
@@ -93,12 +104,24 @@ class Library:
 class Screen:
     def __init__(self, window):
         self.window = window
+        self.theme = None
+        self.cover_key = None
+        self.cover_attributes = {}
+        self.native_art = kitty_cover_enabled()
+        self.image_id = (os.getpid() % 2147483646) + 1
+        self.pending_image = None
+        self.current_image = None
+        self.resize()
+
+    def resize(self):
+        window = self.window
         self.height, self.width = window.getmaxyx()
         self.width -= 1
 
     def palette(self, name):
-        if not curses.has_colors():
+        if self.theme == name or not curses.has_colors():
             return
+        self.theme = name
         accent, secondary, selection = THEMES[name]
         colors = (accent, secondary, 245, 255, 255)
         fallback = (curses.COLOR_CYAN, curses.COLOR_MAGENTA, curses.COLOR_WHITE,
@@ -107,6 +130,78 @@ class Screen:
             fg = color if curses.COLORS >= 256 else fallback[i-1]
             bg = (selection if curses.COLORS >= 256 else curses.COLOR_BLUE) if i == 5 else -1
             curses.init_pair(i, fg, bg)
+
+    def image(self, row, column, pixels, rows, columns):
+        self.pending_image = (pixels, row, column, rows, columns)
+
+    def present_image(self):
+        image = self.pending_image
+        self.pending_image = None
+        current = self.current_image
+        if image is None:
+            self.clear_image()
+            return
+        if current and image[0] is current[0] and image[1:] == current[1:]:
+            return
+        self.clear_image()
+        pixels, row, column, rows, columns = image
+        data = kitty_payload(pixels, self.image_id, rows, columns)
+        # Preserve the cursor position tracked by curses.
+        sys.stdout.write(f"\x1b7\x1b[{row+1};{column+1}H{data}\x1b8")
+        sys.stdout.flush()
+        self.current_image = image
+
+    def clear_image(self):
+        if self.current_image:
+            sys.stdout.write(f"\x1b_Ga=d,d=I,i={self.image_id},q=2\x1b\\")
+            sys.stdout.flush()
+            self.current_image = None
+
+    def cover(self, row, column, rows, ascii_mode):
+        if curses.has_colors() and curses.COLORS >= 256 and curses.COLOR_PAIRS > 6:
+            if self.cover_key is None or self.cover_key[0] is not rows or self.cover_key[1] != ascii_mode:
+                self.cover_key = (rows, ascii_mode)
+                self.cover_attributes = self.prepare_cover_palette(rows, ascii_mode)
+            glyph = " " if ascii_mode else "▀"
+            for y, pixels in enumerate(rows):
+                for x, colors in enumerate(pixels):
+                    self.window.addstr(row + y, column + x, glyph, self.cover_attributes[colors])
+            return
+        ramp = " .,:;ox%#"
+        for y, pixels in enumerate(rows):
+            text = "".join(ramp[round(8 * sum(
+                0.2126*r + 0.7152*g + 0.0722*b for r,g,b in colors) / 510)]
+                           for colors in pixels)
+            self.put(row + y, column, text, 4, len(text))
+
+    @staticmethod
+    def prepare_cover_palette(rows, ascii_mode):
+        def cube(rgb):
+            return tuple(round(channel / 51) for channel in rgb)
+
+        def color_index(rgb):
+            return 16 + rgb[0] * 36 + rgb[1] * 6 + rgb[2]
+
+        def pair_key(pixel):
+            top, bottom = pixel
+            if ascii_mode:
+                average = cube(tuple((a + b) / 2 for a, b in zip(top, bottom)))
+                return average + average
+            return cube(top) + cube(bottom)
+
+        keys = {pixel: pair_key(pixel) for pixels in rows for pixel in pixels}
+        counts = Counter(keys[pixel] for pixels in rows for pixel in pixels)
+        # Python's curses color_pair accepts the first 256 pairs.
+        capacity = min(curses.COLOR_PAIRS, 256) - 6
+        attributes = {}
+        for pair, (key, _) in enumerate(counts.most_common(capacity), start=6):
+            curses.init_pair(pair, color_index(key[:3]), color_index(key[3:]))
+            attributes[key] = curses.color_pair(pair)
+        available = tuple(attributes)
+        for key in counts.keys() - attributes.keys():
+            nearest = min(available, key=lambda match: sum((a-b)**2 for a,b in zip(key,match)))
+            attributes[key] = attributes[nearest]
+        return {pixel: attributes[key] for pixel, key in keys.items()}
 
     def put(self, row, column, value, color=4, width=None):
         if row >= self.height or column >= self.width:
@@ -138,8 +233,12 @@ class PlayerUI:
         self.ascii = ascii_mode or self.data.get("ascii", False)
         self.eq_mode = self.muted = self.shuffle = self.help = self.done = False
         self.theme_before_menu = None
+        self.trail, self.crest = [], []
         self.help_offset = self.band = self.visual = self.cursor = self.tab = 0
         self.pagesize = 10
+        self.cover_source = None
+        self.cover_size = 0
+        self.cover_rows = ()
         self.repeat = "Off"
         self.sort_title = False
         self.group = self.query = self.status = self.prompt = self.value = ""
@@ -195,6 +294,7 @@ class PlayerUI:
         temp.replace(self.state_file)
 
     def start(self, index, position=0):
+        self.trail, self.crest = [], []
         self.index = index
         self.player.open(self.queue[index], position)
         self.status = ""
@@ -338,7 +438,8 @@ class PlayerUI:
         elif key == "r":
             self.repeat = {"Off":"All","All":"One","One":"Off"}[self.repeat]
         elif key == "w":
-            self.visual = (self.visual + 1) % 3
+            self.trail, self.crest = [], []
+            self.visual = (self.visual + 1) % len(VISUALS)
             if self.visual == 2:
                 self.player.visual.stop()
         elif key == "e":
@@ -436,40 +537,142 @@ class PlayerUI:
             title = metadata.get("title") or (self.player.active.stem if self.player.active else "Select a track")
             position, duration = self.player.position, self.player.duration
             amount = min(max(position/duration, 0), 1) if duration else 0
-            bar_size = max(10, pane - 16)
+            cover = self.player.cover.pixels() if h >= 23 else ()
+            column = left + 3 if wide else 0
+            art_rows = 0
+            if cover:
+                reserved = 27 if wide and self.eq_mode else 22 if wide else 18
+                size = 2 * min(20, (pane - 2) // 2, max(4, h - reserved))
+                art_rows = size // 2 + 1
+                art_column = column + (pane - size) // 2
+                if getattr(screen, "native_art", False):
+                    screen.image(top, art_column, cover, size // 2, size)
+                else:
+                    if self.cover_source is not cover or self.cover_size != size:
+                        self.cover_source, self.cover_size = cover, size
+                        self.cover_rows = cover_cells(cover, size)
+                    screen.cover(top, art_column, self.cover_rows, self.ascii)
+            elapsed, total = clock(position), clock(duration)
+            bar_size = max(1, pane - len(elapsed) - len(total) - 6)
             count = round(bar_size*amount)
-            transport = [(f" {self.player.mode.upper()}  {title}",1)]
+            timing = f" {elapsed}  {filled*count}{rule*(bar_size-count)}  {total}"
+            volume = "MUTE" if self.muted else f"VOL {self.volume}%"
+            options = f"Shuffle {'On' if self.shuffle else 'Off'}"
+            tags = " / ".join(str(metadata[k]) for k in ("artist","album") if metadata.get(k))
+            transport = ([(f" {self.player.mode.upper()}",1), (f" {title}",4)]
+                         if cover else [(f" {self.player.mode.upper()}  {title}",1)])
+            if tags and (cover or wide):
+                transport.append((" " + tags,3))
+            repeat_icon = "R" if self.ascii else ("🔂" if self.repeat == "One" else "🔁")
+            shuffle_icon = "S" if self.ascii else "🔀"
+            gap = "   " if pane >= 42 else " "
+            status_line = f" {volume}{gap}{repeat_icon} Repeat {self.repeat}{gap}{shuffle_icon} {options}"
+            transport += [(timing,1), (status_line,3)]
+            limit = (h - top - 3 if wide else h - 10) - art_rows
             if wide:
-                transport += [(" " + " / ".join(str(metadata[k]) for k in ("artist","album") if metadata.get(k)),3)]
-            transport += [(f" {clock(position)}  {filled*count}{rule*(bar_size-count)}  {clock(duration)}",1),
-                          (f" {'MUTE' if self.muted else f'VOL {self.volume}%'}  Repeat {self.repeat}  Shuffle {'On' if self.shuffle else 'Off'}",3)]
-            if self.visual == 0:
+                playback, transport = transport, []
+                pane -= 2
+                available = limit - len(playback) - 2
+            if self.visual not in (1, 2):
                 ramp = " .,:;ox%#" if self.ascii else " ▁▂▃▄▅▆▇█"
-                height = 4 if wide else 1
+                eq_rows = 8 if wide and available >= 12 else 1
+                height = max(2, min(24, available - 2 - eq_rows)) if wide else 1
                 if wide:
-                    transport += [("",3),(" FREQUENCY SPECTRUM",2)]
+                    heading = " " + VISUALS[self.visual]
+                    if self.visual == 8:
+                        bands = self.player.visual.bands
+                        for label, group in zip("BMH", (bands[:9], bands[9:19], bands[19:])):
+                            heading += f"  {label} {100*sum(group)/len(group):3.0f}%"
+                    transport.append((heading,2))
+                columns = pane - 2
+                values = []
+                for i in range(columns):
+                    point = 27 * i / (columns - 1)
+                    if self.visual == 6:
+                        point = abs(2*point-27)
+                    lower = int(point)
+                    fraction = point - lower
+                    bands = self.player.visual.bands
+                    values.append((1-fraction)*bands[lower] + fraction*bands[min(27,lower+1)])
+                if self.visual == 7:
+                    shade = " .:-=+*#@" if self.ascii else " ·░▒▓█"
+                    if self.trail and len(self.trail[0]) != columns:
+                        self.trail.clear()
+                    self.trail.insert(0, "".join(shade[round(x*(len(shade)-1))] for x in values))
+                    del self.trail[24:]
+                elif self.visual == 8:
+                    if len(self.crest) != columns:
+                        self.crest = [0]*columns
+                    self.crest = [max(x, peak-.035) for x,peak in zip(values,self.crest)]
                 for row in reversed(range(height)):
-                    transport.append((" " + "".join(ramp[min(8,max(0,round((value*height-row)*8)))]
-                                      for value in self.player.visual.bands),2 if row > 1 else 1))
-            elif self.visual == 1:
-                transport.append((" " + "    ".join(f"{channel} {filled*min(14,round(level*14))}"
-                                  for channel,level in zip("LR",self.player.visual.peaks)),2))
+                    if self.visual == 7:
+                        age = height-row-1
+                        transport.append((" " + (self.trail[age] if age < len(self.trail) else ""),1 if age < 2 else 2))
+                        continue
+                    depth, scale = row, height
+                    if self.visual in (3,6):
+                        depth, scale = abs(2*row-height+1)//2, (height+1)//2
+                    amounts = [value*scale-depth for value in values]
+                    if self.visual == 8:
+                        line = "".join(rule if x <= 0 and row < peak*height <= row+1
+                                       else ramp[min(8,max(0,round(x*8)))] for x,peak in zip(amounts,self.crest))
+                    elif self.visual == 4:
+                        line = "".join(ramp[8] if .01 < x <= 1.01 else " " for x in amounts)
+                    elif self.visual == 5:
+                        led = "#" if self.ascii else "■"
+                        line = "".join(led if x > .04 else " " for x in amounts)
+                    else:
+                        line = "".join(ramp[min(8,max(0,round(x*8)))] for x in amounts)
+                    transport.append((" " + line,2 if depth > 1 else 1))
+                if wide and self.visual == 6:
+                    transport.append((" 16 kHz" + "40 Hz".center(pane-14) + "16 kHz",3))
+                elif wide and self.visual != 8:
+                    transport.append((" 40 Hz" + " " * (pane - 13) + "16 kHz",3))
+            if self.visual == 1 or (wide and self.visual == 8):
+                meter_width = (pane - 9) // 2
+                meters = []
+                for channel, level in zip("LR", self.player.visual.peaks):
+                    amount = min(meter_width, round(level * meter_width))
+                    meters.append(f"{channel} {filled*amount}{rule*(meter_width-amount)}")
+                transport.append((" " + "   ".join(meters),2))
+            split = len(transport)
+            full_eq = wide and split + 8 <= available
             if wide or self.eq_mode:
                 eq_name = next((name for name, gains in PRESETS.items() if gains == self.gains),"Custom")
-                if wide:
-                    transport += [("",3),(f" EQUALIZER / {eq_name}",2)]
-                for i in range(len(BANDS)) if wide else (self.band,):
-                    scale = list("----+----" if self.ascii else "────┼────")
-                    scale[4+round(self.gains[i]/2.25)] = "o" if self.ascii else "●"
-                    transport.append((f" {pointer if self.eq_mode and i==self.band else ' '} {BANDS[i]:>4} Hz  {''.join(scale)}  {self.gains[i]:+} dB",
-                                      1 if self.eq_mode and i==self.band else 3))
+                if full_eq:
+                    if split:
+                        transport.append(("",3))
+                    transport.append((f" EQUALIZER / {eq_name}",2))
+                    for i, name in enumerate(BANDS):
+                        slider_width = pane - 19 - ((pane - 18) % 2)
+                        scale = list(rule * slider_width)
+                        scale[slider_width // 2] = "+" if self.ascii else "┼"
+                        scale[round((slider_width - 1) * (self.gains[i] + 9) / 18)] = "o" if self.ascii else "●"
+                        active_band = self.eq_mode and i == self.band
+                        label = f" {pointer if active_band else ' '} {name:>4} Hz  {''.join(scale)}  {self.gains[i]:+} dB"
+                        transport.append((label,1 if active_band else 3))
+                else:
+                    transport.append((f" EQ {eq_name}  {BANDS[self.band]} Hz  {self.gains[self.band]:+} dB",2))
             if wide:
-                for i,(line,color) in enumerate(transport[:h-top-3]):
-                    screen.put(top+i,left+3,line,color,pane)
-            else:
-                for line,color in transport[:h-10]:
-                    screen.put(top,0,line,color)
-                    top += 1
+                corners = "++++++" if self.ascii else "╭╮├┤╰╯"
+                edge = "|" if self.ascii else "│"
+                start = h - 3 - len(transport) - 2
+                screen.put(start, column, corners[0]+rule*pane+corners[1],1,pane+2)
+                for i, (line, color) in enumerate(transport):
+                    y = start + i + 1
+                    if split and i == split and not line:
+                        screen.put(y,column,corners[2]+rule*pane+corners[3],1,pane+2)
+                    else:
+                        screen.put(y,column,edge,1,1)
+                        screen.put(y,column+1,line,color,pane)
+                        screen.put(y,column+pane+1,edge,1,1)
+                screen.put(h-4,column,corners[4]+rule*pane+corners[5],1,pane+2)
+                transport = playback
+                pane += 2
+            for i, (line, color) in enumerate(transport[:limit]):
+                screen.put(top + art_rows + i, column, line, color, pane)
+            if not wide:
+                top += art_rows + min(limit, len(transport))
             screen.put(top,0,f" {TABS[self.tab]}{' / '+self.group if self.group else ''} | {len(self.visible)}",1,left)
             top += 1
             screen.put(top,0,f" Search: {self.query}" if self.query else " [ ] move | Del remove" if self.tab==4 else " / search",3,left)
@@ -496,20 +699,25 @@ class PlayerUI:
         curses.use_default_colors()
         curses.curs_set(0)
         window.timeout(100)
-        while not self.done:
-            window.erase()
-            self.update()
-            self.draw(Screen(window))
-            window.refresh()
-            try:
-                key = window.get_wch()
-            except curses.error:
-                continue
-            try:
-                self.handle(key)
-            except (RuntimeError, OSError) as exc:
-                self.status = str(exc)
-
+        screen = Screen(window)
+        try:
+            while not self.done:
+                window.erase()
+                self.update()
+                screen.resize()
+                self.draw(screen)
+                window.refresh()
+                screen.present_image()
+                try:
+                    key = window.get_wch()
+                except curses.error:
+                    continue
+                try:
+                    self.handle(key)
+                except (RuntimeError, OSError) as exc:
+                    self.status = str(exc)
+        finally:
+            screen.clear_image()
 
 def main():
     parser = argparse.ArgumentParser(description="Play the current folder in Sonora.")

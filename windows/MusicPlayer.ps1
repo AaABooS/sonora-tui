@@ -4,6 +4,7 @@ param(
     [switch]$Check,
     [switch]$Preview,
     [switch]$Ascii,
+    [ValidateSet('Auto','Sixel','Cells')][string]$CoverRenderer = 'Auto',
     [ValidateSet('Aurora','Ember','Jade','Nord','Dracula','Solarized','Monokai','Ocean','Rose Pine','Amber','Matrix','Graphite')]
     [string]$ThemeName,
     [ValidateRange(44,250)][int]$PreviewWidth = 112,
@@ -26,7 +27,15 @@ if (!('TerminalMusic.AudioEngine' -as [type])) {
 if (!('TerminalMusic.LibraryMonitor' -as [type])) {
     Add-Type -Path (Join-Path $support 'LibraryMonitor.cs')
 }
+. (Join-Path $support 'CoverArt.ps1')
 $audio = [TerminalMusic.AudioEngine]::new()
+$coverTrack = $null
+$coverBitmap = $null
+$terminalArt = $null
+$nativeCover = $null
+$coverSixel = ''
+$coverFrame = @()
+$coverFrameKey = ''
 $libraryMonitor = $null
 $defaultStore = Join-Path $PSScriptRoot '.music-player.json'
 $defaultRoot = Join-Path $env:USERPROFILE 'Music'
@@ -47,6 +56,14 @@ $presets = [ordered]@{
     Vocal = @(-3,-1,1,4,3,0)
     Bright = @(-1,0,0,1,4,5)
     Night = @(-4,-2,1,2,-1,-3)
+    'Cinema' = @(4, 2, -1, 1, 2, 3)
+    'Lo-Fi' = @(2, 3, 1, -1, -3, -5)
+    'Rock' = @(4, 2, -2, 1, 3, 2)
+    'Acoustic' = @(-2, 0, 2, 2, 1, 3)
+    'Electronic' = @(5, 2, -2, -1, 2, 4)
+    'Jazz' = @(2, 1, 0, 2, 1, 2)
+    'Warm' = @(2, 3, 2, 0, -1, -2)
+    'Air' = @(-2, -1, 0, 1, 2, 4)
 }
 $themes = @(
     @{ Name = 'Aurora';    Accent = 117; Secondary = 176; Selection = 24 }
@@ -63,7 +80,7 @@ $themes = @(
     @{ Name = 'Graphite';  Accent = 252; Secondary = 246; Selection = 238 }
 )
 $unicodeGlyphs = @{
-    Fill = '━'; Rule = '─'; Spectrum = ' ▁▂▃▄▅▆▇█'; Slider = '────┼────'; Dot = [char]$glyphs.Dot
+    Fill = '━'; Rule = '─'; Spectrum = ' ▁▂▃▄▅▆▇█'; Slider = '────┼────'; Dot = '●'
     Pointer = $glyphs.Pointer; Folder = '▸'; Playing = '▶'; Favorite = '♥'; Paused = 'Ⅱ'; Stopped = '■'
     Bullet = '·'; Divider = '│'; Prompt = '▏'; Truncate = '…'
 }
@@ -92,6 +109,9 @@ $glyphs = if ($asciiMode) { $asciiGlyphs } else { $unicodeGlyphs }
 $themeMenu = $false
 $themeBeforeMenu = 0
 $helpOffset = 0
+$visualNames = @('FREQUENCY SPECTRUM','STEREO LEVEL','OFF','MIRROR','SKYLINE','LED MATRIX','BASS VORTEX','WATERFALL','STUDIO')
+$trail = [Collections.Generic.List[string]]::new()
+$crest = [double[]]::new(0)
 $visual = 0
 [float[]]$eq = $presets.Flat
 $eqName = 'Flat'
@@ -213,6 +233,8 @@ function Set-View([string]$name) {
 function Start-Track([int]$at, [double]$position = 0) {
     if ($at -lt 0 -or $at -ge $queue.Count) { return }
     $script:index = $at
+    $trail.Clear()
+    $script:crest = @()
     $script:spectrum = [float[]]::new(28)
     $script:status = ''
     try {
@@ -311,7 +333,7 @@ function Restore-Settings {
         $script:shuffle = [bool]$saved.shuffle
         $script:theme = [Math]::Clamp([int]$saved.theme, 0, $themes.Count - 1)
         if (!$Ascii -and $saved.Contains('asciiMode')) { Set-GlyphMode ([bool]$saved.asciiMode) }
-        $script:visual = [Math]::Clamp([int]$saved.visual, 0, 2)
+        $script:visual = [Math]::Clamp([int]$saved.visual, 0, ($visualNames.Count - 1))
         if ($saved.sort -in 'Title','Folder') { $script:sort = $saved.sort }
     } catch { $script:status = 'Some saved settings could not be read.' }
 }
@@ -436,7 +458,74 @@ function Get-MediaTags($track) {
     $tags
 }
 
+function Format-Cover([int]$size) {
+    $factor = $coverBitmap.Width / [double]$size
+    $samples = @(for ($i = 0; $i -lt $size; $i++) { [int][Math]::Floor(($i + 0.5) * $factor) })
+    $ramp = ' .,:;ox%#'
+    for ($y = 0; $y -lt $size; $y += 2) {
+        $upper = $samples[$y]
+        $lower = $samples[$y + 1]
+        $row = [Text.StringBuilder]::new()
+        foreach ($sample in $samples) {
+            $top = $coverBitmap.GetPixel($sample, $upper)
+            $bottom = $coverBitmap.GetPixel($sample, $lower)
+            if ($Preview) {
+                $intensity = 0.2126 * ($top.R + $bottom.R) + 0.7152 * ($top.G + $bottom.G) + 0.0722 * ($top.B + $bottom.B)
+                [void]$row.Append($ramp[[int][Math]::Round(8 * $intensity / 510)])
+            } elseif ($asciiMode) {
+                $r = ($top.R + $bottom.R) -shr 1
+                $g = ($top.G + $bottom.G) -shr 1
+                $b = ($top.B + $bottom.B) -shr 1
+                [void]$row.Append("$vt[48;2;$r;$g;$($b)m ")
+            } else {
+                [void]$row.Append("$vt[38;2;$($top.R);$($top.G);$($top.B)m$vt[48;2;$($bottom.R);$($bottom.G);$($bottom.B)m▀")
+            }
+        }
+        if (!$Preview) { [void]$row.Append("$vt[0m") }
+        $row.ToString()
+    }
+}
+
+function Find-TerminalArt {
+    if ($CoverRenderer -eq 'Cells') { return }
+    $knownTerminal = $env:WT_SESSION -or $env:TERM -match 'sixel|mlterm|foot|wezterm' -or
+        $env:TERM_PROGRAM -match 'WezTerm'
+    if (!$knownTerminal -and $CoverRenderer -eq 'Auto') { return }
+    $reply = [Text.StringBuilder]::new()
+    [Console]::Write("$vt[16t")
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    while ($timer.ElapsedMilliseconds -lt 250) {
+        while ([Console]::KeyAvailable) {
+            $key = [Console]::ReadKey($true)
+            if (!$reply.Length -and $key.KeyChar -ne [char]27) {
+                $pendingKeys.Enqueue($key)
+                continue
+            }
+            [void]$reply.Append($key.KeyChar)
+            if ($reply.ToString() -match '\x1b\[6;(\d+);(\d+)t$') {
+                $cellHeight = [int]$Matches[1]
+                $cellWidth = [int]$Matches[2]
+                if ($cellHeight -in 6..120 -and $cellWidth -in 4..100) {
+                    return @{ Width = $cellWidth; Height = $cellHeight }
+                }
+            }
+        }
+        Start-Sleep -Milliseconds 10
+    }
+    if ($CoverRenderer -eq 'Sixel') { return @{ Width = 8; Height = 16 } }
+    # Some Windows hosts do not relay the cell-size reply through their console.
+    if (!$env:WT_SESSION -or $env:TERM_PROGRAM -eq 'vscode') { return }
+    if ($null -eq $script:knownWindowsSixel) {
+        try {
+            $script:knownWindowsSixel = [bool](Get-AppxPackage '*WindowsTerminal*' -ErrorAction Stop |
+                Where-Object Version -GE ([version]'1.22') | Select-Object -First 1)
+        } catch { $script:knownWindowsSixel = $false }
+    }
+    if ($script:knownWindowsSixel) { return @{ Width = 8; Height = 16 } }
+}
+
 function Draw-Frame([int]$width, [int]$height) {
+    $script:nativeCover = $null
     if ($width -lt 44 -or $height -lt 17) { return 'Resize the terminal to at least 46 columns and 18 rows. Q exits.' }
     $palette = $themes[$theme]
     $accent = $palette.Accent
@@ -449,6 +538,43 @@ function Draw-Frame([int]$width, [int]$height) {
     $rule = Color ($glyphs.Rule * $width) 240
     $active = if ($index -ge 0 -and $index -lt $queue.Count) { $queue[$index] }
     $tags = Get-MediaTags $active
+    $coverSize = 0
+    if ($active -and $height -ge 23 -and !$showHelp -and !$themeMenu) {
+        if ($coverTrack -ne $active.Path) {
+            $script:coverTrack = $active.Path
+            if ($coverBitmap) { $coverBitmap.Dispose() }
+            $resolution = if ($terminalArt) { 640 } else { 64 }
+            $script:coverBitmap = Read-CoverBitmap $active.Path $resolution
+            $script:coverFrameKey = ''
+        }
+        if ($coverBitmap) {
+            # Reserve rows below the image for transport, visualization, EQ and the library.
+            $reserved = if ($eqOpen -and $wide) { 27 } elseif ($wide) { 22 } else { 19 }
+            $coverSize = 2 * [Math]::Min(20, [Math]::Min([Math]::Floor(($side - 2) / 2), ([Math]::Max(4, $height - $reserved))))
+            $rows = $coverSize / 2
+            if ($terminalArt -and !$Preview) {
+                $pixels = [int][Math]::Min(640, [Math]::Min($coverSize * $terminalArt.Width, $rows * $terminalArt.Height))
+                $coverKey = "Sixel/$pixels"
+                if ($coverFrameKey -ne $coverKey) {
+                    $script:coverSixel = Get-CoverSixel $coverBitmap $pixels
+                    $script:coverFrameKey = $coverKey
+                }
+                $indent = [int][Math]::Floor(($side - $pixels / $terminalArt.Width) / 2)
+                $column = if ($wide) { $left + 4 + $indent } else { 1 + $indent }
+                $script:nativeCover = @{ Row = 4; Rows = $rows; Column = $column; Data = $coverSixel }
+                for ($row = 0; $row -lt $rows; $row++) { $transport.Add('') }
+            } else {
+                $coverKey = "$coverSize/$asciiMode/$Preview"
+                if ($coverFrameKey -ne $coverKey) {
+                    $script:coverFrame = @(Format-Cover $coverSize)
+                    $script:coverFrameKey = $coverKey
+                }
+                $indent = ' ' * [int][Math]::Floor(($side - $coverSize) / 2)
+                foreach ($line in $coverFrame) { $transport.Add($indent + $line) }
+            }
+            $transport.Add('')
+        }
+    }
     $state = $audio.State
     $mode = switch ($state) { Playing { "$($glyphs.Playing) PLAYING" } Paused { "$($glyphs.Paused) PAUSED" } default { "$($glyphs.Stopped) STOPPED" } }
     $position = $audio.Position
@@ -456,47 +582,140 @@ function Draw-Frame([int]$width, [int]$height) {
     $progress = if ($duration -gt 0) { $position / $duration } else { 0 }
     $elapsed = Timecode $position
     $total = Timecode $duration
-    $bar = Meter $progress ($side - $elapsed.Length - $total.Length - 6) $accent
+    $bar = Meter $progress ([Math]::Max(1, $side - $elapsed.Length - $total.Length - 6)) $accent
     $volText = if ($muted) {'MUTE'} else {"VOL $volume%"}
     $title = $tags.title ?? 'Select a track to play'
     $transport.Add((Color (Fit " $mode" $side) $accent))
     $transport.Add((Color (Fit " $title" $side) 255))
-    if ($wide) { $transport.Add((Color (Fit " $($tags.subtitle)" $side) 249)) }
+    if ($tags.subtitle -and ($wide -or $coverSize)) {
+        $transport.Add((Color (Fit " $($tags.subtitle)" $side) 249))
+    }
     $transport.Add(" $elapsed  $bar  $total")
-    $transport.Add((Color (Fit " $volText   Repeat $repeat   Shuffle $shuffle" $side) 249))
-    if ($wide) { $transport.Add('') }
+    $repeatIcon = if ($asciiMode) { 'R' } elseif ($repeat -eq 'One') { '🔂' } else { '🔁' }
+    $shuffleIcon = if ($asciiMode) { 'S' } else { '🔀' }
+    $shuffleText = if ($shuffle) { 'On' } else { 'Off' }
+    $gap = if ($side -ge 42) { '   ' } else { ' ' }
+    $transport.Add((Color (Fit " $volText$gap$repeatIcon Repeat $repeat$gap$shuffleIcon Shuffle $shuffleText" $side) 249))
+    if ($wide) {
+        $playback = $transport
+        $transport = [Collections.Generic.List[string]]::new()
+        $side -= 2
+        $available = $height - 7 - $playback.Count - 2
+        $border = Color $glyphs.Divider $accent
+        $corners = if ($asciiMode) { '++++++' } else { '╭╮├┤╰╯' }
+        $rail = $glyphs.Rule * $side
+    }
 
-    if ($visual -eq 0) {
+    if ($visual -eq 0 -or $visual -ge 3) {
         $raw = if ($state -eq 'Playing') { $audio.Spectrum() } else { [float[]]::new(28) }
         for ($i = 0; $i -lt 28; $i++) { $spectrum[$i] = [Math]::Max([float]$raw[$i], $spectrum[$i] * 0.72) }
         $ramp = $glyphs.Spectrum
-        $levels = if ($wide) { 4 } else { 1 }
-        if ($wide) { $transport.Add((Color ' FREQUENCY SPECTRUM' $second)) }
-        for ($row = $levels - 1; $row -ge 0; $row--) {
-            $cells = for ($i = 0; $i -lt 28; $i++) {
-                $ramp[[Math]::Clamp([int][Math]::Round(($spectrum[$i] * $levels - $row) * 8), 0, 8)]
-            }
-            $transport.Add(' ' + (Color (-join $cells) $(if ($row -ge 2) { $second } else { $accent })))
+        $eqRows = if ($wide -and $available -ge 12) { 8 } else { 1 }
+        $levels = if (!$wide) { 1 } else { [Math]::Clamp($available - 2 - $eqRows, 2, 24) }
+        $heading = " " + $visualNames[$visual]
+        if ($visual -eq 8 -and $wide) {
+            $heading += '   B {0,3}%  M {1,3}%  H {2,3}%' -f ([int](100 * ($spectrum[0..8] | Measure-Object -Average).Average)), ([int](100 * ($spectrum[9..18] | Measure-Object -Average).Average)), ([int](100 * ($spectrum[19..27] | Measure-Object -Average).Average))
         }
-        if ($wide) { $transport.Add((Color ' 40 Hz                 16 kHz' 245)) }
+        if ($wide) { $transport.Add((Color $heading $second)) }
+        $columns = $side - 2
+        $values = for ($i = 0; $i -lt $columns; $i++) {
+            $sample = 27.0 * $i / ($columns - 1)
+            if ($visual -eq 6) { $sample = [Math]::Abs(2 * $sample - 27) }
+            $a = [int][Math]::Floor($sample)
+            $fraction = $sample - $a
+            (1 - $fraction) * $spectrum[$a] + $fraction * $spectrum[[Math]::Min(27, $a + 1)]
+        }
+        $led = if ($asciiMode) { '#' } else { '■' }
+        if ($visual -eq 7) {
+            $shade = if ($asciiMode) { ' .:-=+*#@' } else { ' ·░▒▓█' }
+            if ($trail.Count -and $trail[0].Length -ne $columns) { $trail.Clear() }
+            $trail.Insert(0, (-join $(foreach ($v in $values) { $shade[[int]($v * ($shade.Length - 1))] })))
+            if ($trail.Count -gt 24) { $trail.RemoveAt(24) }
+            for ($n = 0; $n -lt $levels; $n++) {
+                if ($n -lt $trail.Count) {
+                    $transport.Add(' ' + (Color $trail[$n] $(if ($n -lt 2) { $accent } else { $second })))
+                } else { $transport.Add('') }
+            }
+        } else {
+            if ($visual -eq 8) {
+                if ($crest.Count -ne $columns) { $script:crest = [double[]]::new($columns) }
+                for ($j = 0; $j -lt $columns; $j++) {
+                    $crest[$j] = [Math]::Max([double]$values[$j], $crest[$j] - 0.035)
+                }
+            }
+            for ($row = $levels - 1; $row -ge 0; $row--) {
+                $depth = if ($visual -in 3,6) { [Math]::Floor([Math]::Abs($row - ($levels - 1) / 2.0)) } else { $row }
+                $scale = if ($visual -in 3,6) { [Math]::Ceiling($levels / 2.0) } else { $levels }
+                $j = -1
+                $cells = foreach ($value in $values) {
+                    $j++
+                    $amount = $value * $scale - $depth
+                    if ($visual -eq 8 -and $amount -le 0 -and $crest[$j] * $scale -gt $row -and $crest[$j] * $scale -le ($row + 1)) {
+                        $glyphs.Rule
+                    } elseif ($visual -eq 4) {
+                        if ($amount -gt 0.01 -and $amount -le 1.01) { $ramp[8] } else { ' ' }
+                    } elseif ($visual -eq 5) {
+                        if ($amount -gt 0.04) { $led } else { ' ' }
+                    } else {
+                        $ramp[[Math]::Clamp([int][Math]::Round($amount * 8), 0, 8)]
+                    }
+                }
+                $transport.Add(' ' + (Color (-join $cells) $(if ($depth -ge 2) { $second } else { $accent })))
+            }
+        }
+        if ($wide -and $visual -eq 8) {
+            $peaks = if ($state -eq 'Playing') { $audio.Peaks() } else { 0,0 }
+            $meterWidth = [int][Math]::Floor(($side - 9) / 2)
+            $transport.Add(" L $(Meter $peaks[0] $meterWidth $accent)   R $(Meter $peaks[1] $meterWidth $second)")
+        } elseif ($wide -and $visual -eq 6) {
+            $transport.Add((Color (' 16 kHz' + '40 Hz'.PadLeft([int](($side - 9)/2)).PadRight($side - 14) + '16 kHz') 245))
+        } elseif ($wide) {
+            $gap = ' ' * ($side - 13)
+            $transport.Add((Color " 40 Hz$($gap)16 kHz" 245))
+        }
     } elseif ($visual -eq 1) {
         $peaks = if ($state -eq 'Playing') { $audio.Peaks() } else { 0,0 }
         if ($wide) { $transport.Add((Color ' STEREO LEVEL' $second)) }
-        $transport.Add(" L $(Meter $peaks[0] 14 $accent)   R $(Meter $peaks[1] 14 $second)")
+        $meterWidth = [int][Math]::Floor(($side - 9) / 2)
+        $transport.Add(" L $(Meter $peaks[0] $meterWidth $accent)   R $(Meter $peaks[1] $meterWidth $second)")
     }
-    if ($wide) {
-        $transport.Add('')
+    if ($wide) { $split = $transport.Count }
+    if ($wide -and $transport.Count + 8 -le $available) {
+        if ($split) { $transport.Add('') }
         $transport.Add((Color " EQUALIZER / $eqName" $second))
         for ($i = 0; $i -lt $eq.Count; $i++) {
-            $slider = [char[]]$glyphs.Slider
-            $slider[[Math]::Clamp(4 + [int][Math]::Round($eq[$i] / 2.25), 0, 8)] = [char]$glyphs.Dot
+            $sliderWidth = $side - 19 - (($side - 18) % 2)
+            $middle = [int][Math]::Floor($sliderWidth / 2)
+            $slider = [char[]]($glyphs.Rule * $sliderWidth)
+            $slider[$middle] = if ($asciiMode) {'+'} else {'┼'}
+            $position = [int][Math]::Round(($eq[$i] + 9) * ($sliderWidth - 1) / 18)
+            $slider[$position] = [char]$glyphs.Dot
             $pointer = if ($eqOpen -and $i -eq $band) { $glyphs.Pointer } else {' '}
             $value = '{0:+0;-0;0} dB' -f $eq[$i]
-            $line = '{0} {1,4} Hz  {2}  {3,5}' -f $pointer, $bandNames[$i], (-join $slider), $value
-            $transport.Add((Color $line $(if ($pointer -eq $glyphs.Pointer) {$accent} else {250})))
+            $label = '{0} {1,4} Hz  ' -f $pointer, $bandNames[$i]
+            $track = Color (-join $slider) $(if ($eqOpen -and $i -eq $band) {$accent} else {250})
+            $transport.Add((Color $label 249) + $track + (Color ('  {0,5}' -f $value) 249))
         }
-    } elseif ($eqOpen) {
+    } elseif ($eqOpen -or $wide) {
         $transport.Add((Color (Fit " EQ $eqName   $($bandNames[$band]) Hz   $($eq[$band]) dB" $side) $second))
+    }
+
+    if ($wide) {
+        # Anchor the sound panel to the last library row.
+        while ($playback.Count + $transport.Count + 2 -lt $height - 7) { $playback.Add('') }
+        $playback.Add((Color ($corners[0].ToString() + $rail + $corners[1]) $accent))
+        for ($n = 0; $n -lt $transport.Count; $n++) {
+            $line = $transport[$n]
+            if ($split -and $n -eq $split -and !$line) {
+                $playback.Add((Color ($corners[2].ToString() + $rail + $corners[3]) $accent))
+            } else {
+                $visible = ($line -replace '\x1b\[[0-9;]*m','').Length
+                $playback.Add($border + $line + (' ' * [Math]::Max(0, $side - $visible)) + $border)
+            }
+        }
+        $playback.Add((Color ($corners[4].ToString() + $rail + $corners[5]) $accent))
+        $transport = $playback
+        $side += 2
     }
 
     $frameLines.Add((Color '  SONORA' $accent) + (Color (Fit "   $($tracks.Count) tracks | $($palette.Name)" ($width - 8)) 249))
@@ -668,7 +887,7 @@ function Handle-Key([ConsoleKeyInfo]$key) {
             Set-GlyphMode (!$asciiMode)
             $script:status = if ($asciiMode) { 'Display: ASCII interface symbols' } else { 'Display: Unicode interface symbols' }
         }
-        W { $script:visual = ($visual + 1) % 3 }
+        W { $trail.Clear(); $script:crest = @(); $script:visual = ($visual + 1) % $visualNames.Count }
         A {
             if ($selected.Path -and $source -ne 'Queue') {
                 $queue.Add($selected)
@@ -884,7 +1103,11 @@ $audio.SetGain($volume, $muted)
 $audio.SetEqualizer($eq)
 Update-View
 $done = $false
-$lastFrame = ''
+$previousRows = @()
+$previousCover = $null
+$previousWidth = 0
+$previousHeight = 0
+$pendingKeys = [Collections.Generic.Queue[ConsoleKeyInfo]]::new()
 $previousInputEncoding = [Console]::InputEncoding
 $previousOutputEncoding = [Console]::OutputEncoding
 try {
@@ -900,24 +1123,55 @@ try {
     Update-View
 } catch { $status = 'Automatic refresh unavailable. Use U to rescan.' }
 [Console]::Write("$vt[?1049h$vt[?25l$vt[2J")
+$terminalArt = Find-TerminalArt
 try {
     while (!$done) {
         Update-Playback
         Update-LibraryIfChanged
-        $frame = Draw-Frame ([Math]::Max(1, [Console]::WindowWidth - 2)) ([Console]::WindowHeight)
-        if ($frame -ne $lastFrame) {
-            $rows = ($frame -split '\r?\n') -join "$vt[K$([Environment]::NewLine)"
-            [Console]::Write("$vt[H$rows$vt[K$vt[J")
-            $lastFrame = $frame
+        $width = [Math]::Max(1, [Console]::WindowWidth - 2)
+        $height = [Console]::WindowHeight
+        $resized = $width -ne $previousWidth -or $height -ne $previousHeight
+        if ($resized -and $previousWidth -gt 0 -and $terminalArt) {
+            $updatedMetrics = Find-TerminalArt
+            if ($updatedMetrics) { $terminalArt = $updatedMetrics }
         }
-        if ([Console]::KeyAvailable) {
-            try { Handle-Key ([Console]::ReadKey($true)) }
+        $rows = (Draw-Frame $width $height) -split '\r?\n'
+        $coverChanged = $nativeCover.Row -ne $previousCover.Row -or $nativeCover.Column -ne $previousCover.Column -or
+            $nativeCover.Rows -ne $previousCover.Rows -or ![object]::ReferenceEquals($nativeCover.Data, $previousCover.Data)
+        $fullDraw = $resized -or $coverChanged
+        $output = [Text.StringBuilder]::new()
+        if ($fullDraw) { [void]$output.Append("$vt[2J") }
+        for ($row = 0; $row -lt $rows.Count; $row++) {
+            if (!$fullDraw -and $row -lt $previousRows.Count -and $rows[$row] -ceq $previousRows[$row]) { continue }
+            [void]$output.Append("$vt[$($row + 1);1H$($rows[$row])")
+            # In cover rows, the text consists only of the left pane and divider.
+            if (!$nativeCover -or $row + 1 -lt $nativeCover.Row -or $row + 1 -ge $nativeCover.Row + $nativeCover.Rows) {
+                [void]$output.Append("$vt[K")
+            }
+        }
+        if (!$fullDraw -and $rows.Count -lt $previousRows.Count) {
+            [void]$output.Append("$vt[$($rows.Count + 1);1H$vt[J")
+        }
+        if ($nativeCover -and $fullDraw) {
+            [void]$output.Append("$vt[$($nativeCover.Row);$($nativeCover.Column)H$($nativeCover.Data)$vt[H")
+        }
+        if ($output.Length) { [Console]::Write($output.ToString()) }
+        $previousRows = $rows
+        $previousCover = $nativeCover
+        $previousWidth = $width
+        $previousHeight = $height
+        if ($pendingKeys.Count -or [Console]::KeyAvailable) {
+            try {
+                $key = if ($pendingKeys.Count) { $pendingKeys.Dequeue() } else { [Console]::ReadKey($true) }
+                Handle-Key $key
+            }
             catch { $status = "Action failed: $($_.Exception.Message)" }
         } else { Start-Sleep -Milliseconds 55 }
     }
 } finally {
     try { Save-Settings }
     finally {
+        if ($coverBitmap) { $coverBitmap.Dispose() }
         $audio.Dispose()
         [Console]::Write("$vt[0m$vt[?25h$vt[?1049l")
         if ($libraryMonitor) { $libraryMonitor.Dispose() }
