@@ -16,6 +16,10 @@ if [ -e "$launcher" ] && ! grep -Fq '# Sonora repository launcher' "$launcher"; 
 fi
 mkdir -p "$app_dir" "$bin_dir"
 install -m 0644 "$source_dir/sonora.py" "$source_dir/audio.py" "$source_dir/artwork.py" "$app_dir/"
+if command -v rustc >/dev/null 2>&1 && command -v cc >/dev/null 2>&1; then
+    rustc --edition 2021 -O --crate-type cdylib "$source_dir/spectrum.rs" -o "$app_dir/spectrum.so.$$"
+    mv "$app_dir/spectrum.so.$$" "$app_dir/spectrum.so"
+fi
 cat > "$launcher" <<'LAUNCHER'
 #!/bin/sh
 # Sonora repository launcher

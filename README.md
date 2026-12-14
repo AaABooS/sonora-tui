@@ -25,7 +25,7 @@ The installer sets up Sonora for the current Windows user and downloads pinned N
 On Debian or Ubuntu:
 
 ```bash
-sudo apt install python3 mpv ffmpeg
+sudo apt install python3 mpv ffmpeg rustc gcc libsixel-bin
 git clone https://github.com/AaABooS/sonora-tui.git
 cd sonora-tui
 sh linux/install.sh
@@ -40,7 +40,7 @@ If needed, add `~/.local/bin` to your shell's startup configuration. Run `sonora
 
 Sonora uses Sixel in compatible Windows Terminal sessions, and the Kitty graphics protocol in Kitty or WezTerm on Linux. It uses colored terminal cells when image graphics are unavailable. The artwork keeps its aspect ratio above the track details.
 
-On Windows, use **sonora -CoverRenderer Cells** to select the cell renderer, or **sonora -CoverRenderer Sixel** to explicitly request Sixel. On Linux, set **SONORA_COVER_RENDERER=cells** to select the cell renderer.
+On Windows, use **sonora -CoverRenderer Cells** to select the cell renderer, or **sonora -CoverRenderer Sixel** to explicitly request Sixel. On Linux, the installer builds the Rust spectrum analyzer when rustc and cc are available. Sonora detects Sixel support in terminals such as Windows Terminal under WSL. Use `SONORA_COVER_RENDERER=sixel sonora` to force Sixel with img2sixel, or `SONORA_COVER_RENDERER=cells sonora` for text cells.
 
 ## Features
 

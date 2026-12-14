@@ -2,12 +2,59 @@
 from base64 import b64encode
 from concurrent.futures import ThreadPoolExecutor
 import os
+import re
+import select
+import shutil
+import sys
+import termios
+import time
+import tty
 from pathlib import Path
 import subprocess
 import zlib
 
 SIZE = 64
 EXTENSIONS = (".jpg", ".jpeg", ".png", ".bmp", ".gif")
+
+
+SIXEL_CELL = None
+
+
+def detect_sixel():
+    global SIXEL_CELL
+    mode = os.getenv("SONORA_COVER_RENDERER", "auto").lower()
+    if mode == "cells" or kitty_cover_enabled() or not shutil.which("img2sixel"):
+        return
+    if not sys.stdin.isatty() or not sys.stdout.isatty() or os.getenv("TMUX"):
+        return
+    fd = sys.stdin.fileno()
+    saved = termios.tcgetattr(fd)
+    reply = b""
+    try:
+        tty.setcbreak(fd)
+        os.write(sys.stdout.fileno(), b"\x1b[16t\x1b[c")
+        deadline = time.monotonic() + 0.18
+        while time.monotonic() < deadline and not reply.endswith(b"c"):
+            if not select.select([fd], [], [], max(0, deadline-time.monotonic()))[0]:
+                break
+            chunk = os.read(fd, 256)
+            if not chunk:
+                break
+            reply += chunk
+    finally:
+        termios.tcsetattr(fd, termios.TCSANOW, saved)
+    capabilities = re.search(rb"\x1b\[\?([\d;]+)c", reply)
+    if mode == "sixel" or (capabilities and b"4" in capabilities[1].split(b";")) or (
+            not capabilities and os.getenv("WT_SESSION") and os.getenv("WSL_DISTRO_NAME")):
+        metrics = re.search(rb"\x1b\[6;(\d+);(\d+)t", reply)
+        SIXEL_CELL = (int(metrics[2]), int(metrics[1])) if metrics and min(int(metrics[1]), int(metrics[2])) else (8,16)
+
+
+def sixel_payload(raw, size):
+    ppm = b"P6\n640 640\n255\n" + raw
+    result = subprocess.run(["img2sixel", "-w", str(size), "-h", str(size), "-q", "low"],
+                            input=ppm, capture_output=True, timeout=4, check=True)
+    return result.stdout.decode("ascii")
 
 
 def _decode(path, embedded, size):
@@ -26,6 +73,8 @@ def _decode(path, embedded, size):
     raw = process.stdout
     if process.returncode or len(raw) != size * size * 3:
         return ()
+    if size == 640 and SIXEL_CELL:
+        return raw
     return tuple(tuple(tuple(raw[index:index + 3])
                        for index in range(row, row + size * 3, 3))
                  for row in range(0, len(raw), size * 3))
@@ -63,7 +112,7 @@ def cover_cells(pixels, size):
 
 
 def kitty_cover_enabled():
-    return (not os.environ.get("TMUX") and
+    return (os.getenv("SONORA_COVER_RENDERER") != "sixel" and not os.environ.get("TMUX") and
             (os.environ.get("TERM") == "xterm-kitty" or
              os.environ.get("TERM_PROGRAM") == "WezTerm") and
             os.environ.get("SONORA_COVER_RENDERER", "").lower() != "cells")
@@ -87,7 +136,7 @@ class CoverLoader:
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sonora-cover")
         self.future = None
         self.path = None
-        self.resolution = 384 if kitty_cover_enabled() else SIZE
+        self.resolution = 640 if SIXEL_CELL else (384 if kitty_cover_enabled() else SIZE)
 
     def request(self, path):
         if self.path == path:

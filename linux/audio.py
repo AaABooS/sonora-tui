@@ -1,5 +1,6 @@
 """Local mpv playback and FFmpeg-based spectral analysis for Sonora."""
 import array
+import ctypes
 import json
 import math
 from pathlib import Path
@@ -49,6 +50,19 @@ def spectrum(samples):
     return bands
 
 
+def load_analyzer():
+    try:
+        analyze = ctypes.CDLL(str(Path(__file__).with_name("spectrum.so"))).analyze
+    except (OSError, AttributeError):
+        return None
+    analyze.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_double)]
+    analyze.restype = None
+    return analyze
+
+
+ANALYZE = load_analyzer()
+
+
 class Visualizer:
     def __init__(self):
         self.bands = [0.0] * 28
@@ -74,10 +88,16 @@ class Visualizer:
         self.worker.start()
 
     def _read(self, process):
+        result = (ctypes.c_double * 30)()
         while self.process is process:
             block = process.stdout.read(WINDOW_SIZE * 8)
             if len(block) != WINDOW_SIZE * 8:
                 break
+            if ANALYZE:
+                ANALYZE(block, result)
+                self.peaks = result[28], result[29]
+                self.bands = result[:28]
+                continue
             channels = array.array("f", block)
             if sys.byteorder != "little":
                 channels.byteswap()

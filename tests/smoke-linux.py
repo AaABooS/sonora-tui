@@ -107,7 +107,10 @@ def smoke_terminal(root, home, native=False):
     mpv.chmod(0o755)
     environment = {**os.environ, "HOME": str(home), "TERM": "xterm-256color",
                    "PATH": f"{test_bin}{os.pathsep}{os.environ['PATH']}"}
-    if native:
+    if native == "sixel":
+        environment["SONORA_COVER_RENDERER"] = "sixel"
+        environment.pop("TMUX", None)
+    elif native:
         environment["TERM_PROGRAM"] = "WezTerm"
         environment.pop("TMUX", None)
         environment.pop("SONORA_COVER_RENDERER", None)
@@ -135,7 +138,10 @@ def smoke_terminal(root, home, native=False):
                 raise AssertionError(f"Terminal did not display {expected!r}: {buffer[-300:]!r}")
             capture(b"SONORA")
             os.write(master, b"\r")
-            capture(b"\x1b_Ga=T,q=2" if native else "▀".encode())
+            if native == "sixel":
+                capture(b"\x1bPq")
+            else:
+                capture(b"\x1b_Ga=T,q=2" if native else "▀".encode())
             os.write(master, b"h")
             capture(b"Change view")
             os.write(master, b"q")
@@ -231,6 +237,9 @@ def main():
             assert len(ui.library.tracks)==7
         smoke_terminal(root, folder / "home")
         smoke_terminal(root, folder / "kitty-home", native=True)
+        import shutil
+        if shutil.which("img2sixel"):
+            smoke_terminal(root, folder / "sixel-home", native="sixel")
         print("Linux smoke passed: installed curses UI, playback clock, pause/resume, seek, auto-next, EQ, spectrum, queue, playlist and refresh.")
 
 

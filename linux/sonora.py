@@ -3,6 +3,7 @@
 import argparse
 from collections import Counter
 import curses
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -13,6 +14,7 @@ import sys
 import time
 import unicodedata
 
+import artwork
 from artwork import cover_cells, kitty_cover_enabled, kitty_payload
 from audio import Player
 
@@ -85,7 +87,7 @@ class Library:
                 elif suffix in {".m3u", ".m3u8"}:
                     lists.append(path)
         self.tracks = sorted(tracks, key=lambda path: str(path).casefold())
-        known = {path.resolve(): path for path in self.tracks}
+        known = {path: path for path in self.tracks}
         self.imported = {}
         for file in sorted(lists):
             try:
@@ -93,7 +95,7 @@ class Library:
                 for raw in file.read_text(encoding="utf-8-sig", errors="replace").splitlines():
                     line = raw.strip()
                     if line and not line.startswith("#") and "://" not in line:
-                        match = known.get((file.parent / line.replace("\\", "/")).resolve())
+                        match = known.get(Path(os.path.normpath(file.parent / line.replace("\\", "/"))))
                         if match:
                             paths.append(match)
                 self.imported[str(file.relative_to(self.root))] = paths
@@ -107,7 +109,9 @@ class Screen:
         self.theme = None
         self.cover_key = None
         self.cover_attributes = {}
-        self.native_art = kitty_cover_enabled()
+        self.cell = artwork.SIXEL_CELL
+        self.native_art = bool(self.cell) or kitty_cover_enabled()
+        self.encoding = None
         self.image_id = (os.getpid() % 2147483646) + 1
         self.pending_image = None
         self.current_image = None
@@ -132,7 +136,29 @@ class Screen:
             curses.init_pair(i, fg, bg)
 
     def image(self, row, column, pixels, rows, columns):
+        if self.cell:
+            width, height = self.cell
+            size = min(640, columns * width, rows * height)
+            column += (columns - size // width) // 2
+            if not self.encoding or pixels is not self.encoding[0] or size != self.encoding[1]:
+                if self.encoding:
+                    self.encoding[2].cancel()
+                future = self.executor.submit(artwork.sixel_payload, pixels, size)
+                self.encoding = (pixels, size, future)
+            future = self.encoding[2]
+            if not future.done():
+                return
+            if future.exception():
+                self.native_art = False
+                return
         self.pending_image = (pixels, row, column, rows, columns)
+
+    def prepare_refresh(self):
+        if self.cell and self.current_image:
+            old, new = self.current_image, self.pending_image
+            if not new or old[0] is not new[0] or old[1:] != new[1:]:
+                self.window.clearok(True)
+                self.current_image = None
 
     def present_image(self):
         image = self.pending_image
@@ -145,14 +171,14 @@ class Screen:
             return
         self.clear_image()
         pixels, row, column, rows, columns = image
-        data = kitty_payload(pixels, self.image_id, rows, columns)
+        data = self.encoding[2].result() if self.cell else kitty_payload(pixels, self.image_id, rows, columns)
         # Preserve the cursor position tracked by curses.
         sys.stdout.write(f"\x1b7\x1b[{row+1};{column+1}H{data}\x1b8")
         sys.stdout.flush()
         self.current_image = image
 
     def clear_image(self):
-        if self.current_image:
+        if self.current_image and not self.cell:
             sys.stdout.write(f"\x1b_Ga=d,d=I,i={self.image_id},q=2\x1b\\")
             sys.stdout.flush()
             self.current_image = None
@@ -244,6 +270,8 @@ class PlayerUI:
         self.group = self.query = self.status = self.prompt = self.value = ""
         self.index = -1
         self.visible = []
+        self.scanner = None
+        self.pending_scan = None
         self.next_scan = time.monotonic() + 3
         self.refresh()
         self.player.command("set_property", "volume", self.volume)
@@ -274,10 +302,11 @@ class PlayerUI:
             self.visible.sort(key=lambda item: (item.stem if isinstance(item, Path) else item).casefold())
         self.cursor = max(0, min(self.cursor, len(self.visible) - 1))
 
-    def scan(self):
+    def scan(self, library=None):
+        self.pending_scan = None
         selected = self.visible[self.cursor] if self.visible else None
         count = len(self.library.tracks)
-        self.library.scan()
+        self.library = library or Library(self.library.root)
         self.refresh()
         if selected in self.visible:
             self.cursor = self.visible.index(selected)
@@ -337,8 +366,13 @@ class PlayerUI:
                 self.player.visual.start(self.player.active, self.player.position, self.gains)
         elif self.player.visual.key:
             self.player.visual.stop()
-        if time.monotonic() >= self.next_scan:
-            self.scan()
+        if self.pending_scan and self.pending_scan.done():
+            self.scan(self.pending_scan.result())
+        if time.monotonic() >= self.next_scan and not self.pending_scan:
+            if self.scanner:
+                self.pending_scan = self.scanner.submit(Library, self.library.root)
+            else:
+                self.scan()
             self.next_scan = time.monotonic() + 3
 
     def choose_tab(self, index):
@@ -550,6 +584,9 @@ class PlayerUI:
                 else:
                     if self.cover_source is not cover or self.cover_size != size:
                         self.cover_source, self.cover_size = cover, size
+                        if isinstance(cover, bytes):
+                            offsets = [int((i + .5) * 640 / size) for i in range(size)]
+                            cover = [[tuple(cover[3*(640*y+x):3*(640*y+x)+3]) for x in offsets] for y in offsets]
                         self.cover_rows = cover_cells(cover, size)
                     screen.cover(top, art_column, self.cover_rows, self.ascii)
             elapsed, total = clock(position), clock(duration)
@@ -698,14 +735,17 @@ class PlayerUI:
     def run(self, window):
         curses.use_default_colors()
         curses.curs_set(0)
-        window.timeout(100)
+        window.timeout(60)
+        self.scanner = ThreadPoolExecutor(max_workers=1)
         screen = Screen(window)
+        screen.executor = self.player.cover.executor
         try:
             while not self.done:
                 window.erase()
                 self.update()
                 screen.resize()
                 self.draw(screen)
+                screen.prepare_refresh()
                 window.refresh()
                 screen.present_image()
                 try:
@@ -717,6 +757,7 @@ class PlayerUI:
                 except (RuntimeError, OSError) as exc:
                     self.status = str(exc)
         finally:
+            self.scanner.shutdown(wait=False, cancel_futures=True)
             screen.clear_image()
 
 def main():
@@ -732,6 +773,7 @@ def main():
     if missing:
         parser.error("install " + " and ".join(missing) + " first")
     try:
+        artwork.detect_sixel()
         with Player() as player:
             ui = PlayerUI(root, player, args.ascii, args.theme)
             try:
