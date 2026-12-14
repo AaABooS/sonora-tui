@@ -152,6 +152,39 @@ def smoke_terminal(root, home, native=False):
             os.close(master)
 
 
+def preview(ui, output):
+    from unittest.mock import Mock
+    from sonora import PRESETS
+    names = ("First Light|Signal Fire|Soft Focus|Quiet Room|Atlas|Night Drive|Meridian|"
+             "Last Train Home|Static Bloom|Glass Harbor|Lunar Tide|Driftwood|Overpass|"
+             "Lighthouse|Horizon Lines|Wild Blue|Afterimage|The Fold|October Rain|"
+             "Daybreak|Slow Orbit|Parallel Lines|Distant Shores|Sunday Morning|"
+             "Low Sun|Outbound|Passenger|Paper Moon|Evening Air|Violet|Golden Hour|"
+             "City Lights|Winter Garden|Open Water|Heat Haze|Avalon|New Moon|"
+             "Reflection|Sea Change|In Transit|Cloud Atlas|Solstice|Blue Hour|"
+             "Starlight|Under the Pines|Far Away").split("|")
+    artists = ["Northline", "Alta Vale", "Mira West", "Kairo", "Eden Lake", "Nova Coast"]
+    tracks = [ui.library.root / f"{i+1:02} - {artists[i%6]} - {name}.wav" for i,name in enumerate(names)]
+    player = Mock(active=tracks[5], mode="Playing", position=109, duration=258,
+                  properties={"metadata":{"title":"Night Drive","artist":"Nova Coast","album":"Late Hours"}})
+    player.cover.pixels.return_value = ui.player.cover.pixels()
+    player.visual.bands = [.32,.45,.58,.77,.71,.89,.67,.61,.43,.55,.48,.29,.43,.63,
+                           .56,.39,.33,.41,.26,.23,.37,.31,.16,.23,.13,.09,.16,.05]
+    player.visual.peaks = (.75,.61)
+    demo = PlayerUI(ui.library.root, player, theme="Solarized")
+    demo.library.tracks = demo.visible = demo.queue = tracks
+    demo.index = demo.cursor = 5
+    demo.favorites = {str(tracks[i]) for i in (1,9,13,22,31,36)}
+    demo.visual = 8
+    demo.crest = [.68 + .18*math.cos(i/3) for i in range(39)]
+    demo.gains = PRESETS["Electronic"][:]
+    demo.shuffle, demo.repeat, demo.volume = True, "All", 68
+    screen = RecordingScreen()
+    screen.height = 55
+    demo.draw(screen)
+    Path(output).write_text(json.dumps(screen.items,ensure_ascii=False),encoding="utf-8")
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix="sonora-test-") as directory:
         folder = Path(directory)
@@ -216,7 +249,7 @@ def main():
                                  if kind != "cover" and "PLAYING" in value]
             assert compact_cover and compact_transport and max(compact_cover) < min(compact_transport)
             if len(sys.argv)>1:
-                Path(sys.argv[1]).write_text(json.dumps(screen.items,ensure_ascii=False),encoding="utf-8")
+                preview(ui, sys.argv[1])
             ui.handle(" ")
             wait(ui,lambda: player.mode=="Paused")
             ui.handle(" ")

@@ -2,9 +2,9 @@
 
 **Play the folder you're in.** Sonora is a keyboard-first terminal player for local music on Windows and Linux.
 
-![Sonora playing a synthetic demo library with playback progress, a live spectrum, and a six-band equalizer](docs/terminal-preview.png)
+![Sonora in Solarized with a Sixel album cover, Studio visualizer and six-band equalizer](docs/terminal-preview.png)
 
-*Preview generated from the Linux renderer using synthetic audio and track names.*
+*Solarized theme with Studio visualizer. This Linux preview uses demo tracks, simulated audio levels and an original cover encoded and decoded through Sixel.*
 
 ## Windows
 
